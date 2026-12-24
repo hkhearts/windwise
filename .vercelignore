@@ -1,0 +1,12 @@
+# Exclude local dev/runtime artifacts from Vercel uploads
+node_modules
+.git
+.aerospira-data
+.windwise-data
+dist
+*.log
+*.tsbuildinfo
+.env
+.env.*
+nice
+db
