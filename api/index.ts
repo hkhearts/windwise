@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { windwiseMiddleware } from '../server/windwiseHandler';
+import { windwiseMiddleware } from '../server/windwiseHandler.js';
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   const rawUrl = req.url || '/';
