@@ -259,16 +259,19 @@ export const RecommendationScreen: React.FC = () => {
           </h2>
         </div>
         <p className="text-xs text-slate-600 leading-relaxed">
-          Inspect the actual Archimedean spiral wind turbine 3D model on an estimated DEM terrain
-          for your exact location with interactive wind simulation and separate performance
-          analysis.
+          Launch the interactive 3D Digital Twin starting directly with your recommended turbine (
+          <span className="font-semibold text-slate-900">
+            {best.turbine.category} — {best.turbine.modelName}
+          </span>
+          ), and switch live across all HAWT, VAWT (H-Darrieus, Savonius, Darrieus, Helical), and
+          Archimedean Spiral 3D models on your site&apos;s DEM terrain.
         </p>
         <button
           onClick={openDigitalTwin}
           className="w-full py-3.5 px-5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-sm shadow-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
         >
           <Box className="w-4 h-4" />
-          Digital Twin Simulation
+          Open {best.turbine.category} 3D Digital Twin
         </button>
       </div>
 

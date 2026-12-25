@@ -14,6 +14,8 @@ import {
 import {
   ArrowLeft,
   Camera,
+  CheckCircle2,
+  Compass,
   Download,
   Maximize2,
   Minimize2,
@@ -28,10 +30,18 @@ import { useWindWiseStore } from '../useWindWiseStore';
 import {
   ARCHIMEDES_GLB_SPECS,
   DEFAULT_ARCHIMEDES_PARAMS,
-  evaluateArchimedesPoint,
   evaluateArchimedesSite,
   type ArchimedesCalibrationParams,
 } from './archimedesPerfEngine';
+import {
+  TWIN_ARCHITECTURES,
+  TWIN_ARCHITECTURE_MAP,
+  evaluateTwinInstantState,
+  evaluateTwinSiteMetrics,
+  getTwinTurbineOptions,
+  mapTurbineToArchitecture,
+  type TwinArchitectureId,
+} from './turbineTwinEngine';
 import {
   ArchimedesTerrainViewer,
   type SelectedPartInfo,
@@ -69,6 +79,31 @@ export const DigitalTwinPage: React.FC = () => {
   const [showLabels, setShowLabels] = useState(true);
   const [selectedPart, setSelectedPart] = useState<SelectedPartInfo | null>(null);
 
+  const turbineOptions = useMemo(() => getTwinTurbineOptions(), []);
+
+  // Automatically default to the exact recommended turbine model & architecture!
+  const recommendedTurbine = recommendation?.recommendedModel?.turbine ?? recommendation?.bestVawt?.turbine ?? null;
+  const recommendedArchId: TwinArchitectureId = recommendedTurbine
+    ? mapTurbineToArchitecture(recommendedTurbine)
+    : 'vawt_h_darrieus';
+  const recommendedModelId = recommendedTurbine?.id ?? 'vawt-aeolos-v-3kw';
+
+  const [architectureId, setArchitectureId] = useState<TwinArchitectureId>(recommendedArchId);
+  const [selectedModelId, setSelectedModelId] = useState<string>(recommendedModelId);
+
+  // Sync automatically if user opens a different saved assessment recommendation
+  useEffect(() => {
+    setArchitectureId(recommendedArchId);
+    setSelectedModelId(recommendedModelId);
+    setSelectedPart(null);
+  }, [recommendedModelId, recommendedArchId]);
+
+  const activeOption = useMemo(
+    () => turbineOptions.find((o) => o.id === selectedModelId) ?? turbineOptions[0],
+    [turbineOptions, selectedModelId]
+  );
+  const activeArchMeta = TWIN_ARCHITECTURE_MAP[architectureId];
+
   const [terrain, setTerrain] = useState<TerrainGridData>({
     status: 'estimated_fallback',
     source: 'Loading DEM terrain grid...',
@@ -105,15 +140,33 @@ export const DigitalTwinPage: React.FC = () => {
   useEffect(() => {
     if (!location) return;
     let active = true;
-    void fetchSiteTerrainGrid(location.latitude, location.longitude, location.elevationM).then(
-      (g) => {
-        if (active) setTerrain(g);
-      }
-    );
+    void fetchSiteTerrainGrid(location.latitude, location.longitude, location.elevationM).then((g) => {
+      if (active) setTerrain(g);
+    });
     return () => {
       active = false;
     };
   }, [location?.latitude, location?.longitude]);
+
+  const handleSelectArchitecture = (archId: TwinArchitectureId) => {
+    setArchitectureId(archId);
+    setSelectedPart(null);
+    if (archId === recommendedArchId) {
+      setSelectedModelId(recommendedModelId);
+    } else {
+      const def = TWIN_ARCHITECTURE_MAP[archId].defaultModelId;
+      setSelectedModelId(def);
+    }
+    setCameraPreset('iso');
+    setCameraPresetNonce((n) => n + 1);
+  };
+
+  const handleSelectModel = (modelId: string) => {
+    setSelectedModelId(modelId);
+    setSelectedPart(null);
+    const opt = turbineOptions.find((o) => o.id === modelId);
+    if (opt) setArchitectureId(opt.architectureId);
+  };
 
   const localGroundElevM = useMemo(
     () => sampleTerrainElevationM(terrain, config.siteOffsetXNorm, config.siteOffsetZNorm),
@@ -125,19 +178,23 @@ export const DigitalTwinPage: React.FC = () => {
 
   const instantState = useMemo(
     () =>
-      evaluateArchimedesPoint({
+      evaluateTwinInstantState({
+        selectedModelId,
+        architectureId,
         windSpeedMs,
         windDirectionDeg,
         airDensityKgM3: airDensity,
-        config,
+        archConfig: config,
+        turbineYawDeg: config.turbineYawDeg,
       }),
-    [windSpeedMs, windDirectionDeg, airDensity, config]
+    [selectedModelId, architectureId, windSpeedMs, windDirectionDeg, airDensity, config]
   );
 
-  // Live IS 875 Pt 3 Cantilever Mast Structural Metrics (responds live to Wind Speed & Height!)
+  // Live IS 875 Pt 3 Cantilever Mast Structural Metrics for the active turbine's swept area!
   const structuralLive = useMemo(() => {
     const qDyn = 0.5 * airDensity * instantState.effectiveWindMs * instantState.effectiveWindMs;
-    const thrustN = qDyn * instantState.sweptAreaM2 * 1.15;
+    const ct = architectureId === 'hawt_3blade' ? 0.85 : architectureId === 'vawt_savonius' ? 1.25 : 1.05;
+    const thrustN = qDyn * instantState.sweptAreaM2 * ct;
     const H = config.hubHeightM;
     const momentKnm = (thrustN * H) / 1000;
     const dOut = 0.14;
@@ -155,9 +212,23 @@ export const DigitalTwinPage: React.FC = () => {
       safetyFactor: Number(safetyFactor.toFixed(1)),
       tipDeflMm: Number(tipDeflMm.toFixed(1)),
     };
-  }, [airDensity, instantState.effectiveWindMs, instantState.sweptAreaM2, config.hubHeightM]);
+  }, [airDensity, instantState.effectiveWindMs, instantState.sweptAreaM2, config.hubHeightM, architectureId]);
 
-  const siteAssessment = useMemo(() => {
+  const activeSiteMetrics = useMemo(() => {
+    if (!windData || !recommendation) return null;
+    return evaluateTwinSiteMetrics({
+      selectedModelId,
+      architectureId,
+      windData,
+      baseRecommendation: recommendation,
+      archConfig: config,
+      hubHeightM: config.hubHeightM,
+      localElevDeltaM: localGroundElevM - terrain.centerElevationM,
+    });
+  }, [selectedModelId, architectureId, windData, recommendation, config, localGroundElevM, terrain.centerElevationM]);
+
+  // Separate Archimedean comparison column stays available in 3-way table regardless of active 3D view
+  const archComparisonMetrics = useMemo(() => {
     if (!windData || !recommendation) return null;
     return evaluateArchimedesSite({
       windData,
@@ -169,13 +240,15 @@ export const DigitalTwinPage: React.FC = () => {
 
   const monthlyData = useMemo(
     () =>
-      siteAssessment
-        ? MONTHS.map((m, i) => ({ month: m, kwh: siteAssessment.monthlyBreakdownKwh[i] }))
+      activeSiteMetrics
+        ? MONTHS.map((m, i) => ({ month: m, kwh: activeSiteMetrics.monthlyBreakdownKwh[i] }))
         : [],
-    [siteAssessment]
+    [activeSiteMetrics]
   );
 
   const handleReset = () => {
+    setArchitectureId(recommendedArchId);
+    setSelectedModelId(recommendedModelId);
     setWindSpeedMs(Math.max(1.5, Number(initialWindMs.toFixed(1))));
     setWindDirectionDeg(initialWindDir);
     setConfig({
@@ -194,7 +267,7 @@ export const DigitalTwinPage: React.FC = () => {
     if (!c) return;
     const a = document.createElement('a');
     a.href = c.toDataURL('image/png');
-    a.download = `WindWise_DigitalTwin_${location?.latitude.toFixed(4)}_${location?.longitude.toFixed(4)}_${vizMode}.png`;
+    a.download = `WindWise_${architectureId}_${location?.latitude.toFixed(4)}_${location?.longitude.toFixed(4)}_${vizMode}.png`;
     a.click();
   };
 
@@ -214,7 +287,7 @@ export const DigitalTwinPage: React.FC = () => {
     }
   };
 
-  if (!location || !windData || !recommendation || !siteAssessment) {
+  if (!location || !windData || !recommendation || !activeSiteMetrics || !archComparisonMetrics) {
     return (
       <div className="max-w-lg mx-auto px-4 py-12 text-center space-y-3">
         <p className="text-sm text-slate-600">No active location assessment loaded.</p>
@@ -227,6 +300,12 @@ export const DigitalTwinPage: React.FC = () => {
       </div>
     );
   }
+
+  const isViewingRecommended = selectedModelId === recommendedModelId;
+  const activeRotorDia =
+    architectureId === 'archimedean_glb' ? config.rotorDiameterM : activeOption.rotorDiameterM;
+  const activeRotorHeight =
+    architectureId === 'archimedean_glb' ? null : activeOption.rotorHeightM;
 
   return (
     <div className="max-w-7xl mx-auto px-3 sm:px-5 pt-4 pb-28 space-y-4">
@@ -242,11 +321,17 @@ export const DigitalTwinPage: React.FC = () => {
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <h1 className="text-base sm:text-lg font-extrabold tracking-tight truncate">
-                Archimedean Wind Turbine — Engineering Digital Twin
+                {activeArchMeta.fullLabel} — Digital Twin
               </h1>
-              <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 text-[10px] font-bold">
-                LIVE TELEMETRY
-              </span>
+              {isViewingRecommended ? (
+                <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 text-[10px] font-bold inline-flex items-center gap-1">
+                  <CheckCircle2 className="w-3 h-3" /> RECOMMENDED FOR SITE
+                </span>
+              ) : (
+                <span className="px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-300 border border-sky-400/30 text-[10px] font-bold">
+                  COMPARING MODEL
+                </span>
+              )}
             </div>
             <p className="text-[11px] text-slate-300 font-mono mt-0.5 truncate">
               {location.locality || location.city || location.district || 'India Site'} • {location.latitude.toFixed(5)}° N,{' '}
@@ -282,6 +367,73 @@ export const DigitalTwinPage: React.FC = () => {
             {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
             {isFullscreen ? 'Exit' : 'Fullscreen'}
           </button>
+        </div>
+      </div>
+
+      {/* ALL-TURBINE 3D ARCHITECTURE SWITCHER (HAWT + All VAWT Types + Archimedean GLB) */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-2.5 shadow-2xs space-y-2">
+        <div className="flex items-center justify-between flex-wrap gap-2 px-1">
+          <div className="text-[11px] font-bold text-slate-700 uppercase tracking-wide flex items-center gap-1.5">
+            <Compass className="w-3.5 h-3.5 text-blue-600" />
+            3D Turbine Architecture (HAWT & VAWT Types)
+          </div>
+          <div className="text-[11px] text-slate-500">
+            Site Recommended:{' '}
+            <button
+              onClick={() => handleSelectModel(recommendedModelId)}
+              className="font-bold text-emerald-700 hover:underline cursor-pointer"
+            >
+              {recommendedTurbine ? `${recommendedTurbine.category} — ${recommendedTurbine.modelName}` : 'VAWT'}
+            </button>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5">
+          {TWIN_ARCHITECTURES.map((arch) => {
+            const active = architectureId === arch.id;
+            const isRec = recommendedArchId === arch.id;
+            return (
+              <button
+                key={arch.id}
+                onClick={() => handleSelectArchitecture(arch.id)}
+                className={`relative rounded-xl border px-2.5 py-2 text-left transition-all cursor-pointer ${
+                  active
+                    ? 'bg-slate-900 border-slate-900 text-white shadow-xs'
+                    : isRec
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-950 hover:bg-emerald-100'
+                      : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-blue-50 hover:border-blue-200'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span
+                    className={`text-[9px] font-extrabold uppercase tracking-wider px-1.5 py-0.5 rounded ${
+                      active
+                        ? arch.category === 'HAWT'
+                          ? 'bg-sky-500/30 text-sky-200'
+                          : 'bg-purple-500/30 text-purple-200'
+                        : arch.category === 'HAWT'
+                          ? 'bg-blue-100 text-blue-700'
+                          : 'bg-purple-100 text-purple-700'
+                    }`}
+                  >
+                    {arch.category}
+                  </span>
+                  {isRec && (
+                    <span
+                      className={`text-[9px] font-bold px-1.5 py-0.5 rounded ${
+                        active ? 'bg-emerald-500 text-white' : 'bg-emerald-600 text-white'
+                      }`}
+                    >
+                      BEST
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] font-bold mt-1 leading-tight">{arch.shortLabel}</div>
+                <div className={`text-[9.5px] mt-0.5 ${active ? 'text-slate-300' : 'text-slate-500'}`}>
+                  Cp {arch.cpRangeLabel}
+                </div>
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -332,9 +484,13 @@ export const DigitalTwinPage: React.FC = () => {
             </div>
           </div>
 
-          <div className="h-[400px] sm:h-[500px] w-full">
+          <div className="h-[410px] sm:h-[510px] w-full">
             <ArchimedesTerrainViewer
               terrain={terrain}
+              architectureId={architectureId}
+              modelLabel={instantState.modelLabel}
+              rotorDiaM={activeRotorDia}
+              rotorHeightM={activeRotorHeight}
               config={config}
               windSpeedMs={windSpeedMs}
               windDirectionDeg={windDirectionDeg}
@@ -367,17 +523,42 @@ export const DigitalTwinPage: React.FC = () => {
               </div>
             ) : (
               <span className="text-slate-500">
-                Click any 3D component (Spiral Blades, Bolted Flange, Mast, Foundation) to inspect material & structural state.
+                Click any 3D component (Blades, Hub/Generator, Bolted Flange, Mast, Foundation) to inspect material & structural state.
               </span>
             )}
             <span className="text-[10px] font-mono text-slate-400">
-              {ARCHIMEDES_GLB_SPECS.filePath} • {ARCHIMEDES_GLB_SPECS.rawTriangles.toLocaleString()} tris
+              {architectureId === 'archimedean_glb'
+                ? `${ARCHIMEDES_GLB_SPECS.filePath} • ${ARCHIMEDES_GLB_SPECS.rawTriangles.toLocaleString()} tris`
+                : `${activeArchMeta.axisLabel} • ${instantState.powerCurveSourceLabel}`}
             </span>
           </div>
         </div>
 
         {/* Right Controls & Structural Safety Column */}
         <div className="lg:col-span-4 space-y-3">
+          {/* Specific Model Selector Dropdown */}
+          <div className="bg-white rounded-2xl border border-slate-200 p-3.5 space-y-2 text-xs">
+            <label htmlFor="twin-model-select" className="block font-bold text-slate-900">
+              Active Turbine Model (11 DB Models + GLB)
+            </label>
+            <select
+              id="twin-model-select"
+              value={selectedModelId}
+              onChange={(e) => handleSelectModel(e.target.value)}
+              className="w-full px-2.5 py-2 rounded-xl border border-slate-300 bg-slate-50 text-xs font-medium text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+            >
+              {turbineOptions.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.id === recommendedModelId ? '★ [RECOMMENDED] ' : ''}
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <p className="text-[11px] text-slate-500 leading-snug">
+              {activeArchMeta.engineeringSummary}
+            </p>
+          </div>
+
           {/* Quick Executive Scenario Presets */}
           <div className="bg-white rounded-2xl border border-slate-200 p-3.5 space-y-2 text-xs">
             <div className="font-bold text-slate-900">Quick Wind Scenarios</div>
@@ -423,13 +604,21 @@ export const DigitalTwinPage: React.FC = () => {
               </div>
               <input type="range" min={0} max={360} step={1} value={windDirectionDeg} onChange={(e) => setWindDirectionDeg(Number(e.target.value))} className="w-full mt-1 accent-blue-600" />
             </label>
-            <label className="block">
-              <div className="flex justify-between font-medium text-slate-700">
-                <span>Turbine Intake Yaw</span>
-                <span className="font-mono text-purple-700">{Math.round(config.turbineYawDeg)}°</span>
+
+            {activeArchMeta.isOmnidirectional ? (
+              <div className="rounded-lg bg-purple-50 border border-purple-200 px-2.5 py-1.5 text-[11px] font-medium text-purple-800 flex items-center justify-between">
+                <span>Yaw Tracking</span>
+                <span className="font-bold">Omnidirectional 360°</span>
               </div>
-              <input type="range" min={0} max={360} step={1} value={config.turbineYawDeg} onChange={(e) => setConfig((c) => ({ ...c, turbineYawDeg: Number(e.target.value) }))} className="w-full mt-1 accent-purple-600" />
-            </label>
+            ) : (
+              <label className="block">
+                <div className="flex justify-between font-medium text-slate-700">
+                  <span>Turbine Intake Yaw</span>
+                  <span className="font-mono text-purple-700">{Math.round(config.turbineYawDeg)}°</span>
+                </div>
+                <input type="range" min={0} max={360} step={1} value={config.turbineYawDeg} onChange={(e) => setConfig((c) => ({ ...c, turbineYawDeg: Number(e.target.value) }))} className="w-full mt-1 accent-purple-600" />
+              </label>
+            )}
 
             <div className="grid grid-cols-3 gap-1.5 pt-1">
               {(['ground', 'pole_mounted', 'rooftop'] as const).map((mt) => (
@@ -480,33 +669,52 @@ export const DigitalTwinPage: React.FC = () => {
             </div>
           </div>
 
-          {/* Adjustable Archimedean Calibration */}
-          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="font-bold text-slate-900">Rotor Calibration</span>
-              <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-purple-50 text-purple-700">
-                Preliminary Est.
-              </span>
+          {/* Active Model Specs OR Archimedean Calibration */}
+          {architectureId === 'archimedean_glb' ? (
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-slate-900">Archimedean GLB Calibration</span>
+                <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-purple-50 text-purple-700">
+                  Preliminary Est.
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <label htmlFor="arch-rotor-dia">
+                  <span className="text-[10px] text-slate-500">Rotor Ø (m)</span>
+                  <input id="arch-rotor-dia" name="rotorDiameterM" type="number" step={0.1} min={0.6} max={3.5} value={config.rotorDiameterM} onChange={(e) => setConfig((c) => ({ ...c, rotorDiameterM: Math.max(0.5, Number(e.target.value) || 1.5) }))} className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 font-mono" />
+                </label>
+                <label htmlFor="arch-cp-max">
+                  <span className="text-[10px] text-slate-500">Cp Max (&lt; 0.593)</span>
+                  <input id="arch-cp-max" name="cpMax" type="number" step={0.02} min={0.08} max={0.42} value={config.cpMax} onChange={(e) => setConfig((c) => ({ ...c, cpMax: Math.max(0.08, Math.min(0.42, Number(e.target.value) || 0.24)) }))} className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 font-mono" />
+                </label>
+                <label htmlFor="arch-efficiency">
+                  <span className="text-[10px] text-slate-500">Efficiency η</span>
+                  <input id="arch-efficiency" name="combinedEfficiency" type="number" step={0.02} min={0.4} max={0.95} value={config.combinedEfficiency} onChange={(e) => setConfig((c) => ({ ...c, combinedEfficiency: Math.max(0.4, Math.min(0.95, Number(e.target.value) || 0.78)) }))} className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 font-mono" />
+                </label>
+                <label htmlFor="arch-gen-rating">
+                  <span className="text-[10px] text-slate-500">Gen Rating (W)</span>
+                  <input id="arch-gen-rating" name="generatorRatedPowerW" type="number" step={100} min={300} max={6000} value={config.generatorRatedPowerW} onChange={(e) => setConfig((c) => ({ ...c, generatorRatedPowerW: Math.max(300, Number(e.target.value) || 1500) }))} className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 font-mono" />
+                </label>
+              </div>
             </div>
-            <div className="grid grid-cols-2 gap-2">
-              <label htmlFor="arch-rotor-dia">
-                <span className="text-[10px] text-slate-500">Rotor Ø (m)</span>
-                <input id="arch-rotor-dia" name="rotorDiameterM" type="number" step={0.1} min={0.6} max={3.5} value={config.rotorDiameterM} onChange={(e) => setConfig((c) => ({ ...c, rotorDiameterM: Math.max(0.5, Number(e.target.value) || 1.5) }))} className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 font-mono" />
-              </label>
-              <label htmlFor="arch-cp-max">
-                <span className="text-[10px] text-slate-500">Cp Max (&lt; 0.593)</span>
-                <input id="arch-cp-max" name="cpMax" type="number" step={0.02} min={0.08} max={0.42} value={config.cpMax} onChange={(e) => setConfig((c) => ({ ...c, cpMax: Math.max(0.08, Math.min(0.42, Number(e.target.value) || 0.24)) }))} className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 font-mono" />
-              </label>
-              <label htmlFor="arch-efficiency">
-                <span className="text-[10px] text-slate-500">Efficiency η</span>
-                <input id="arch-efficiency" name="combinedEfficiency" type="number" step={0.02} min={0.4} max={0.95} value={config.combinedEfficiency} onChange={(e) => setConfig((c) => ({ ...c, combinedEfficiency: Math.max(0.4, Math.min(0.95, Number(e.target.value) || 0.78)) }))} className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 font-mono" />
-              </label>
-              <label htmlFor="arch-gen-rating">
-                <span className="text-[10px] text-slate-500">Gen Rating (W)</span>
-                <input id="arch-gen-rating" name="generatorRatedPowerW" type="number" step={100} min={300} max={6000} value={config.generatorRatedPowerW} onChange={(e) => setConfig((c) => ({ ...c, generatorRatedPowerW: Math.max(300, Number(e.target.value) || 1500) }))} className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 font-mono" />
-              </label>
+          ) : (
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-slate-900">Active Rotor Specifications</span>
+                <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-blue-50 text-blue-700">
+                  {activeOption.category}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] font-mono text-slate-700">
+                <span>Rated: {activeOption.ratedPowerKw} kW</span>
+                <span>Cut-In: {activeOption.cutInMs} m/s</span>
+                <span>Rotor Ø: {activeOption.rotorDiameterM} m</span>
+                <span>Height: {activeOption.rotorHeightM ? `${activeOption.rotorHeightM} m` : 'Circular'}</span>
+                <span>Swept A: {instantState.sweptAreaM2} m²</span>
+                <span>Opt. TSR: {instantState.tsr}</span>
+              </div>
             </div>
-          </div>
+          )}
         </div>
       </div>
 
@@ -519,8 +727,8 @@ export const DigitalTwinPage: React.FC = () => {
           ['Mech Power', `${instantState.mechanicalPowerW} W`],
           ['Elec Power', `${instantState.electricalPowerW} W`],
           ['Operating Cp', `${instantState.cpOperating}`],
-          ['Annual Yield', `${siteAssessment.annualKwh} kWh`],
-          ['Est. CO₂ Offset', `${(siteAssessment.annualKwh * 0.82).toFixed(0)} kg/yr`],
+          ['Annual Yield', `${activeSiteMetrics.annualKwh} kWh`],
+          ['Est. CO₂ Offset', `${(activeSiteMetrics.annualKwh * 0.82).toFixed(0)} kg/yr`],
         ].map(([k, v]) => (
           <div key={k} className="bg-white rounded-xl border border-slate-200 p-2.5 shadow-2xs">
             <div className="text-[10px] text-slate-500 font-medium">{k}</div>
@@ -561,25 +769,25 @@ export const DigitalTwinPage: React.FC = () => {
               <td className="py-2 px-3 font-sans text-slate-600">Annual Generation</td>
               <td className="py-2 px-3">{recommendation.bestHawt.netAepKwh} kWh/yr</td>
               <td className="py-2 px-3">{recommendation.bestVawt.netAepKwh} kWh/yr</td>
-              <td className="py-2 px-3 bg-purple-50/40 font-bold text-purple-800">{siteAssessment.annualKwh} kWh/yr</td>
+              <td className="py-2 px-3 bg-purple-50/40 font-bold text-purple-800">{archComparisonMetrics.annualKwh} kWh/yr</td>
             </tr>
             <tr>
               <td className="py-2 px-3 font-sans text-slate-600">Monthly Generation</td>
               <td className="py-2 px-3">{(recommendation.bestHawt.netAepKwh / 12).toFixed(1)} kWh</td>
               <td className="py-2 px-3">{(recommendation.bestVawt.netAepKwh / 12).toFixed(1)} kWh</td>
-              <td className="py-2 px-3 bg-purple-50/40">{siteAssessment.monthlyKwh} kWh</td>
+              <td className="py-2 px-3 bg-purple-50/40">{archComparisonMetrics.monthlyKwh} kWh</td>
             </tr>
             <tr>
               <td className="py-2 px-3 font-sans text-slate-600">Est. Installed Cost</td>
               <td className="py-2 px-3">₹{recommendation.bestHawt.estimatedInstalledCostInr.toLocaleString('en-IN')}</td>
               <td className="py-2 px-3">₹{recommendation.bestVawt.estimatedInstalledCostInr.toLocaleString('en-IN')}</td>
-              <td className="py-2 px-3 bg-purple-50/40">₹{siteAssessment.estimatedInstalledCostInr.toLocaleString('en-IN')}</td>
+              <td className="py-2 px-3 bg-purple-50/40">₹{archComparisonMetrics.estimatedInstalledCostInr.toLocaleString('en-IN')}</td>
             </tr>
             <tr>
               <td className="py-2 px-3 font-sans font-bold text-slate-900">Overall Score</td>
               <td className="py-2 px-3 font-bold">{recommendation.hawtScore} / 100</td>
               <td className="py-2 px-3 font-bold">{recommendation.vawtScore} / 100</td>
-              <td className="py-2 px-3 bg-purple-100 text-purple-950 font-extrabold">{siteAssessment.overallScore} / 100</td>
+              <td className="py-2 px-3 bg-purple-100 text-purple-950 font-extrabold">{archComparisonMetrics.overallScore} / 100</td>
             </tr>
           </tbody>
         </table>
@@ -589,11 +797,11 @@ export const DigitalTwinPage: React.FC = () => {
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs">
           <h3 className="text-xs font-bold text-slate-900 mb-2">
-            Wind Speed vs Electrical Power (W) & Rotor Speed (RPM)
+            {instantState.modelLabel} — Wind Speed vs Electrical Power (W) & RPM
           </h3>
           <div className="h-60">
             <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={siteAssessment.powerCurveSeries}>
+              <LineChart data={activeSiteMetrics.powerCurveSeries}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
                 <XAxis dataKey="windMs" tick={{ fontSize: 10 }} unit=" m/s" />
                 <YAxis yAxisId="left" tick={{ fontSize: 10 }} unit=" W" />
@@ -609,7 +817,7 @@ export const DigitalTwinPage: React.FC = () => {
 
         <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs">
           <h3 className="text-xs font-bold text-slate-900 mb-2">
-            Estimated Monthly Site Generation (kWh) — Seasonal Wind Profile
+            {instantState.modelLabel} — Estimated Monthly Generation (kWh)
           </h3>
           <div className="h-60">
             <ResponsiveContainer width="100%" height="100%">

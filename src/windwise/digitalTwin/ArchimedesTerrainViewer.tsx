@@ -6,7 +6,9 @@ import { analyzeAndSegmentGLB } from '../../engine/glbAnalyzer';
 import { createWaveWindRibbons } from '../../engine/scene/WaveWindRibbons';
 import { createVolumetricField3D } from '../../engine/scene/VolumetricField3D';
 import type { PrimaryVisualizationMode, SimulationTelemetry } from '../../types/simulation';
-import type { ArchimedesCalibrationParams, ArchimedesInstantState } from './archimedesPerfEngine';
+import type { ArchimedesCalibrationParams } from './archimedesPerfEngine';
+import type { TwinArchitectureId, UnifiedTwinInstantState } from './turbineTwinEngine';
+import { buildProceduralTurbine, type BuiltTurbineRig } from './turbineModels3D';
 import { sampleTerrainElevationM, type TerrainGridData } from './terrainService';
 
 export type TwinVizMode =
@@ -31,12 +33,16 @@ export interface SelectedPartInfo {
 
 interface Props {
   terrain: TerrainGridData;
+  architectureId: TwinArchitectureId;
+  modelLabel: string;
+  rotorDiaM: number;
+  rotorHeightM: number | null;
   config: ArchimedesCalibrationParams;
   windSpeedMs: number;
   windDirectionDeg: number;
   isPlaying: boolean;
   vizMode: TwinVizMode;
-  instantState: ArchimedesInstantState;
+  instantState: UnifiedTwinInstantState;
   cameraPreset: TwinCameraPreset;
   cameraPresetNonce: number;
   ambientTempC: number;
@@ -51,7 +57,11 @@ interface Props {
 const TERRAIN_SCENE_SPAN = 26;
 const ELEV_EXAGGERATION = 0.085;
 
-function makeTelemetry(state: ArchimedesInstantState, rotorAngleRad: number, ambientTempC: number): SimulationTelemetry {
+function makeTelemetry(
+  state: UnifiedTwinInstantState,
+  rotorAngleRad: number,
+  ambientTempC: number
+): SimulationTelemetry {
   return {
     simTimeS: 0,
     rotorAngleRad,
@@ -91,7 +101,7 @@ function makeTelemetry(state: ArchimedesInstantState, rotorAngleRad: number, amb
     structuralRootBendingNm: state.torqueNm * 1.4,
     blades: [0, 1, 2].map((i) => ({
       bladeIndex: i,
-      name: `Spiral Blade #${i + 1}`,
+      name: `Blade #${i + 1}`,
       azimuthDeg: ((rotorAngleRad * 180) / Math.PI + i * 120) % 360,
       localRelVelocityMs: state.effectiveWindMs * 1.15,
       aoaDeg: 14,
@@ -156,6 +166,10 @@ function createCompassRingTexture(): THREE.CanvasTexture {
 
 export const ArchimedesTerrainViewer: React.FC<Props> = ({
   terrain,
+  architectureId,
+  modelLabel,
+  rotorDiaM,
+  rotorHeightM,
   config,
   windSpeedMs,
   windDirectionDeg,
@@ -174,15 +188,29 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const labelRefs = useRef<Record<string, HTMLDivElement | null>>({});
-  const [loadStatus, setLoadStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [loadStatus, setLoadStatus] = useState<'loading' | 'ready' | 'error'>('ready');
   const [loadError, setLoadError] = useState('');
+  const [calloutTexts, setCalloutTexts] = useState({
+    rotor: 'Rotor Blades',
+    flange: 'Bolted Flange (Flush)',
+  });
 
-  // Stores exact offset from GLB bottom footplate -> GLB coaxial shaft axis
+  // GLB refs & metrics
   const glbBaseToAxisRef = useRef(0.76);
   const glbCenterXOffsetRef = useRef(0);
+  const activeCenterYRef = useRef(0.9);
+  const activeHasYawRef = useRef(true);
+  const glbLoadedOnceRef = useRef(false);
+
+  // Swap hook to switch procedural turbine without rebuilding WebGL context
+  const swapProceduralRef = useRef<((arch: TwinArchitectureId, lbl: string, d: number, h: number | null) => void) | null>(null);
 
   const liveRef = useRef({
     terrain,
+    architectureId,
+    modelLabel,
+    rotorDiaM,
+    rotorHeightM,
     config,
     windSpeedMs,
     windDirectionDeg,
@@ -194,6 +222,10 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
   });
   liveRef.current = {
     terrain,
+    architectureId,
+    modelLabel,
+    rotorDiaM,
+    rotorHeightM,
     config,
     windSpeedMs,
     windDirectionDeg,
@@ -213,7 +245,11 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
 
   useEffect(() => {
     rotorAngleRef.current = 0;
-  }, [resetRotorNonce]);
+  }, [resetRotorNonce, architectureId]);
+
+  useEffect(() => {
+    swapProceduralRef.current?.(architectureId, modelLabel, rotorDiaM, rotorHeightM);
+  }, [architectureId, modelLabel, rotorDiaM, rotorHeightM]);
 
   useEffect(() => {
     if (cameraPresetNonce === 0) return;
@@ -221,20 +257,22 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
     const tz = config.siteOffsetZNorm * (TERRAIN_SCENE_SPAN * 0.38);
     const baseElev = sampleTerrainElevationM(terrain, config.siteOffsetXNorm, config.siteOffsetZNorm);
     const groundY = (baseElev - terrain.minElevationM) * ELEV_EXAGGERATION;
-    const mountTopY =
-      config.mountType === 'rooftop'
-        ? 1.25 + Math.max(0.55, config.hubHeightM * 0.06)
-        : config.mountType === 'pole_mounted'
-          ? Math.max(1.25, config.hubHeightM * 0.16)
-          : 0.45;
-    const axisY = groundY + mountTopY + glbBaseToAxisRef.current;
+    const mountStartY = config.mountType === 'rooftop' ? 1.25 : 0.22;
+    const mastLen =
+      config.mountType === 'ground'
+        ? 0.28
+        : config.mountType === 'rooftop'
+          ? Math.max(0.55, config.hubHeightM * 0.06)
+          : Math.max(1.05, config.hubHeightM * 0.16);
+    const mountTopY = mountStartY + mastLen;
+    const axisY = groundY + mountTopY + activeCenterYRef.current;
 
     const presets: Record<TwinCameraPreset, { pos: THREE.Vector3; target: THREE.Vector3 }> = {
-      iso: { pos: new THREE.Vector3(tx + 3.8, axisY + 1.4, tz + 4.3), target: new THREE.Vector3(tx, axisY - 0.35, tz) },
-      front: { pos: new THREE.Vector3(tx - 4.4, axisY + 0.25, tz + 0.05), target: new THREE.Vector3(tx, axisY - 0.15, tz) },
-      side: { pos: new THREE.Vector3(tx + 0.05, axisY + 0.25, tz + 4.8), target: new THREE.Vector3(tx, axisY - 0.25, tz) },
-      top: { pos: new THREE.Vector3(tx + 0.1, axisY + 6.4, tz + 0.15), target: new THREE.Vector3(tx, axisY - 0.4, tz) },
-      flange: { pos: new THREE.Vector3(tx + 1.9, groundY + mountTopY + 0.35, tz + 2.0), target: new THREE.Vector3(tx, groundY + mountTopY, tz) },
+      iso: { pos: new THREE.Vector3(tx + 4.3, axisY + 1.6, tz + 4.8), target: new THREE.Vector3(tx, axisY - 0.25, tz) },
+      front: { pos: new THREE.Vector3(tx - 4.8, axisY + 0.25, tz + 0.05), target: new THREE.Vector3(tx, axisY - 0.15, tz) },
+      side: { pos: new THREE.Vector3(tx + 0.05, axisY + 0.25, tz + 5.1), target: new THREE.Vector3(tx, axisY - 0.2, tz) },
+      top: { pos: new THREE.Vector3(tx + 0.1, axisY + 6.8, tz + 0.15), target: new THREE.Vector3(tx, axisY - 0.35, tz) },
+      flange: { pos: new THREE.Vector3(tx + 2.0, groundY + mountTopY + 0.38, tz + 2.1), target: new THREE.Vector3(tx, groundY + mountTopY, tz) },
     };
     camTargetAnimRef.current = { active: true, ...presets[cameraPreset] };
   }, [cameraPreset, cameraPresetNonce]);
@@ -248,7 +286,7 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
     scene.fog = new THREE.Fog('#e0f2fe', 18, 48);
 
     const camera = new THREE.PerspectiveCamera(42, el.clientWidth / Math.max(1, el.clientHeight), 0.05, 140);
-    camera.position.set(4.6, 3.8, 5.2);
+    camera.position.set(4.8, 4.1, 5.4);
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -266,13 +304,13 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
     controls.maxPolarAngle = Math.PI * 0.492;
     controls.minDistance = 0.9;
     controls.maxDistance = 20;
-    controls.target.set(0, 1.85, 0);
+    controls.target.set(0, 2.25, 0);
     controls.addEventListener('start', () => {
       if (camTargetAnimRef.current) camTargetAnimRef.current.active = false;
     });
 
-    // Studio-grade daylight morning lighting
-    scene.add(new THREE.HemisphereLight('#f0f9ff', '#94a3b8', 1.2));
+    // Studio daylight morning lighting
+    scene.add(new THREE.HemisphereLight('#f0f9ff', '#94a3b8', 1.25));
     const sun = new THREE.DirectionalLight('#fffbeb', 1.75);
     sun.position.set(12, 16, 10);
     sun.castShadow = true;
@@ -300,9 +338,10 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
       const eVal = terrain.elevations[i] ?? terrain.centerElevationM;
       const hNorm = Math.max(0, Math.min(1, (eVal - terrain.minElevationM) / elevSpan));
       tPos.setY(i, (eVal - terrain.minElevationM) * ELEV_EXAGGERATION);
-      const c = hNorm < 0.5
-        ? new THREE.Color().lerpColors(cLow, cMid, hNorm * 2)
-        : new THREE.Color().lerpColors(cMid, cHigh, (hNorm - 0.5) * 2);
+      const c =
+        hNorm < 0.5
+          ? new THREE.Color().lerpColors(cLow, cMid, hNorm * 2)
+          : new THREE.Color().lerpColors(cMid, cHigh, (hNorm - 0.5) * 2);
       tCol[i * 3] = c.r;
       tCol[i * 3 + 1] = c.g;
       tCol[i * 3 + 2] = c.b;
@@ -323,11 +362,10 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
     contourWire.position.y = 0.01;
     terrainGroup.add(contourWire);
 
-    // Site Anchor (follows user X/Z placement on DEM terrain)
     const siteAnchor = new THREE.Group();
     scene.add(siteAnchor);
 
-    // Ground Compass Ring Texture
+    // Compass Ring
     const compassTex = createCompassRingTexture();
     const compassPlane = new THREE.Mesh(
       new THREE.PlaneGeometry(3.8, 3.8),
@@ -337,13 +375,12 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
     compassPlane.position.y = 0.03;
     siteAnchor.add(compassPlane);
 
-    // Structural Mounting Assembly — TERMINATES FLUSH AT THE BOTTOM OF GLB SUPPORT STAND (ZERO CLIPPING!)
+    // Shared Mast & Foundation (terminates FLUSH at mountTopY beneath EVERY turbine!)
     const structMatSteel = new THREE.MeshStandardMaterial({ color: '#475569', metalness: 0.72, roughness: 0.32 });
     const structMatFlange = new THREE.MeshStandardMaterial({ color: '#334155', metalness: 0.78, roughness: 0.28 });
     const boltMat = new THREE.MeshStandardMaterial({ color: '#e2e8f0', metalness: 0.92, roughness: 0.2 });
     const concMat = new THREE.MeshStandardMaterial({ color: '#cbd5e1', roughness: 0.92, metalness: 0.05 });
 
-    // Concrete Foundation Plinth / Rooftop Curb
     const foundationPlinth = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.22, 1.15), concMat);
     foundationPlinth.position.y = 0.11;
     foundationPlinth.castShadow = true;
@@ -357,7 +394,6 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
     } satisfies SelectedPartInfo;
     siteAnchor.add(foundationPlinth);
 
-    // Rooftop Building Block (only visible in Rooftop mode)
     const rooftopBuilding = new THREE.Mesh(
       new THREE.BoxGeometry(2.1, 1.25, 2.1),
       new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.85, metalness: 0.02 })
@@ -367,12 +403,13 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
     rooftopBuilding.receiveShadow = true;
     siteAnchor.add(rooftopBuilding);
 
-    const roofParapetMat = new THREE.MeshStandardMaterial({ color: '#94a3b8', roughness: 0.8 });
-    const parapetRing = new THREE.Mesh(new THREE.BoxGeometry(2.18, 0.1, 2.18), roofParapetMat);
+    const parapetRing = new THREE.Mesh(
+      new THREE.BoxGeometry(2.18, 0.1, 2.18),
+      new THREE.MeshStandardMaterial({ color: '#94a3b8', roughness: 0.8 })
+    );
     parapetRing.position.y = 1.25;
     siteAnchor.add(parapetRing);
 
-    // Tapered Structural Galvanized Mast (stops strictly AT mountTopY, beneath GLB stand!)
     const mastPole = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.095, 1.0, 28), structMatSteel);
     mastPole.castShadow = true;
     mastPole.receiveShadow = true;
@@ -385,20 +422,19 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
     } satisfies SelectedPartInfo;
     siteAnchor.add(mastPole);
 
-    // Top Bolted Mounting Flange + 4 Gusset Stiffeners + 8 Hex Bolts (seats flush under GLB stand!)
     const topFlangeGroup = new THREE.Group();
     siteAnchor.add(topFlangeGroup);
 
-    const topPlate = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.045, 0.56), structMatFlange);
+    const topPlate = new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.045, 0.58), structMatFlange);
     topPlate.position.y = -0.022;
     topPlate.castShadow = true;
     topPlate.receiveShadow = true;
     topPlate.userData.partInfo = {
       id: 'flange',
       label: 'Bolted Top Mounting Flange & Gussets',
-      role: 'Interface to GLB Cradle Support Stand',
+      role: 'Interface to Turbine Base / Yaw Ring',
       material: '16 mm MS Plate + 4 Triangular Gussets + 8× SS304 Bolts',
-      status: 'Seated Flush Beneath Turbine Cradle Base',
+      status: 'Seated Flush Beneath Turbine Assembly',
     } satisfies SelectedPartInfo;
     topFlangeGroup.add(topPlate);
 
@@ -416,31 +452,34 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
       topFlangeGroup.add(bolt);
     }
 
-    // Power Conduit + IP65 Junction Box on mast
-    const conduit = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 1.0, 12), new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.6 }));
+    const conduit = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.014, 0.014, 1.0, 12),
+      new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.6 })
+    );
     siteAnchor.add(conduit);
 
-    const jBox = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.24, 0.12), new THREE.MeshStandardMaterial({ color: '#f1f5f9', roughness: 0.5 }));
+    const jBox = new THREE.Mesh(
+      new THREE.BoxGeometry(0.18, 0.24, 0.12),
+      new THREE.MeshStandardMaterial({ color: '#f1f5f9', roughness: 0.5 })
+    );
     jBox.position.set(0.16, 0.55, 0.0);
     jBox.castShadow = true;
     siteAnchor.add(jBox);
 
-    // Yaw Assembly Group — Positioned so GLB support_stand bottom rests FLUSH on topFlangeGroup (y = mountTopY)!
-    const yawGroup = new THREE.Group();
-    siteAnchor.add(yawGroup);
-
-    const rotorSpinGroup = new THREE.Group();
-    const stationaryGlbGroup = new THREE.Group();
-    yawGroup.add(rotorSpinGroup);
-    yawGroup.add(stationaryGlbGroup);
+    // ================= 1) ARCHIMEDEAN GLB CONTAINER =================
+    const glbYawGroup = new THREE.Group();
+    siteAnchor.add(glbYawGroup);
+    const glbRotorSpinGroup = new THREE.Group();
+    const glbStationaryGroup = new THREE.Group();
+    glbYawGroup.add(glbRotorSpinGroup, glbStationaryGroup);
 
     const glbPartsRef: Array<{
       mesh: THREE.Mesh;
-      role: string;
       origMat: THREE.Material;
       wireMat: THREE.MeshBasicMaterial;
       roleMat: THREE.MeshStandardMaterial;
     }> = [];
+    const glbClickable: THREE.Object3D[] = [];
 
     const rolePalette: Record<string, string> = {
       rotor_blade: '#2563eb',
@@ -452,92 +491,131 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
       unknown: '#94a3b8',
     };
 
-    const clickable: THREE.Object3D[] = [foundationPlinth, mastPole, topPlate];
+    const loadGlbIfNeeded = () => {
+      if (glbLoadedOnceRef.current) return;
+      glbLoadedOnceRef.current = true;
+      setLoadStatus('loading');
+      const loader = new GLTFLoader();
+      loader.load(
+        '/models/archimedes-windmill.glb',
+        (gltf) => {
+          const analyzed = analyzeAndSegmentGLB(gltf, 'archimedes-windmill.glb');
+          const axisPt = analyzed.report.shaftCenterRaw;
+          const rawDia = Math.max(0.05, analyzed.report.estimatedRotorDiameterRaw || 0.199);
+          const scale = 1.2 / rawDia;
+          const minStandYRaw = analyzed.report.rawBoundingBox.min.y;
+          glbBaseToAxisRef.current = Math.max(0.35, (axisPt.y - minStandYRaw) * scale);
+          const rawCenterX = (analyzed.report.rawBoundingBox.min.x + analyzed.report.rawBoundingBox.max.x) * 0.5;
+          glbCenterXOffsetRef.current = (rawCenterX - axisPt.x) * scale;
 
-    const loader = new GLTFLoader();
-    loader.load(
-      '/models/archimedes-windmill.glb',
-      (gltf) => {
-        const analyzed = analyzeAndSegmentGLB(gltf, 'archimedes-windmill.glb');
-        const axisPt = analyzed.report.shaftCenterRaw;
-        const rawDia = Math.max(0.05, analyzed.report.estimatedRotorDiameterRaw || 0.199);
-        const scale = 1.2 / rawDia;
-
-        // Exact vertical drop from rotor axis down to lowest vertex of GLB support stand!
-        const minStandYRaw = analyzed.report.rawBoundingBox.min.y;
-        const dropToStandBottom = Math.max(0.35, (axisPt.y - minStandYRaw) * scale);
-        glbBaseToAxisRef.current = dropToStandBottom;
-
-        // Center GLB horizontally over the flange
-        const rawCenterX = (analyzed.report.rawBoundingBox.min.x + analyzed.report.rawBoundingBox.max.x) * 0.5;
-        glbCenterXOffsetRef.current = (rawCenterX - axisPt.x) * scale;
-
-        for (const part of analyzed.parts) {
-          const clonedGeo = part.geometry.clone();
-          // Shift so rotor shaft axis is at local (y=0, z=0) for exact coaxial spinning
-          clonedGeo.translate(-axisPt.x, -axisPt.y, -axisPt.z);
-          clonedGeo.scale(scale, scale, scale);
-
-          const origMat = part.material.clone();
-          const mesh = new THREE.Mesh(clonedGeo, origMat);
-          mesh.castShadow = true;
-          mesh.receiveShadow = true;
-
-          const isRotating =
-            part.info.role === 'rotor_blade' ||
-            part.info.role === 'rotor_hub' ||
-            part.info.role === 'central_shaft';
-
-          mesh.userData.partInfo = {
-            id: part.info.id,
-            label: part.info.label,
-            role: part.info.role.replace('_', ' '),
-            material: isRotating ? 'Composite / Alloy Rotating Assembly (GLB)' : 'Powder-Coated Steel Housing (GLB)',
-            status: isRotating ? 'Rotating Coaxially Around X-Axis' : 'Stationary Support Assembly',
-          } satisfies SelectedPartInfo;
-          clickable.push(mesh);
-
-          if (isRotating) rotorSpinGroup.add(mesh);
-          else stationaryGlbGroup.add(mesh);
-
-          glbPartsRef.push({
-            mesh,
-            role: part.info.role,
-            origMat,
-            wireMat: new THREE.MeshBasicMaterial({
-              color: isRotating ? '#2563eb' : '#334155',
-              wireframe: true,
-            }),
-            roleMat: new THREE.MeshStandardMaterial({
-              color: rolePalette[part.info.role] ?? '#64748b',
-              roughness: 0.42,
-              metalness: 0.35,
-            }),
-          });
+          for (const part of analyzed.parts) {
+            const clonedGeo = part.geometry.clone();
+            clonedGeo.translate(-axisPt.x, -axisPt.y, -axisPt.z);
+            clonedGeo.scale(scale, scale, scale);
+            const origMat = part.material.clone();
+            const mesh = new THREE.Mesh(clonedGeo, origMat);
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+            const isRotating =
+              part.info.role === 'rotor_blade' ||
+              part.info.role === 'rotor_hub' ||
+              part.info.role === 'central_shaft';
+            mesh.userData.partInfo = {
+              id: part.info.id,
+              label: part.info.label,
+              role: part.info.role.replace('_', ' '),
+              material: isRotating ? 'Composite / Alloy Rotating Assembly (GLB)' : 'Powder-Coated Steel Housing (GLB)',
+              status: isRotating ? 'Rotating Coaxially Around X-Axis' : 'Stationary Support Assembly',
+            } satisfies SelectedPartInfo;
+            glbClickable.push(mesh);
+            if (isRotating) glbRotorSpinGroup.add(mesh);
+            else glbStationaryGroup.add(mesh);
+            glbPartsRef.push({
+              mesh,
+              origMat,
+              wireMat: new THREE.MeshBasicMaterial({ color: isRotating ? '#2563eb' : '#334155', wireframe: true }),
+              roleMat: new THREE.MeshStandardMaterial({ color: rolePalette[part.info.role] ?? '#64748b', roughness: 0.42, metalness: 0.35 }),
+            });
+          }
+          if (liveRef.current.architectureId === 'archimedean_glb') {
+            activeCenterYRef.current = glbBaseToAxisRef.current;
+          }
+          setLoadStatus('ready');
+        },
+        undefined,
+        (err) => {
+          setLoadStatus('error');
+          setLoadError(err instanceof Error ? err.message : 'Failed to load /models/archimedes-windmill.glb');
         }
-        setLoadStatus('ready');
-      },
-      undefined,
-      (err) => {
-        setLoadStatus('error');
-        setLoadError(err instanceof Error ? err.message : 'Failed to load /models/archimedes-windmill.glb');
+      );
+    };
+
+    // ================= 2) PROCEDURAL HAWT & VAWT CONTAINER =================
+    const procMountGroup = new THREE.Group();
+    siteAnchor.add(procMountGroup);
+    let activeRig: BuiltTurbineRig | null = null;
+
+    const baseClickable: THREE.Object3D[] = [foundationPlinth, mastPole, topPlate];
+
+    const mountArchitecture = (
+      arch: TwinArchitectureId,
+      lbl: string,
+      diaM: number,
+      hM: number | null
+    ) => {
+      if (activeRig) {
+        procMountGroup.remove(activeRig.root);
+        activeRig.dispose();
+        activeRig = null;
       }
+
+      if (arch === 'archimedean_glb') {
+        glbYawGroup.visible = true;
+        procMountGroup.visible = false;
+        activeHasYawRef.current = true;
+        activeCenterYRef.current = glbBaseToAxisRef.current;
+        loadGlbIfNeeded();
+        setCalloutTexts({
+          rotor: 'Spiral Blades (GLB)',
+          flange: 'Bolted Flange (Zero Axis Clip)',
+        });
+      } else {
+        glbYawGroup.visible = false;
+        procMountGroup.visible = true;
+        setLoadStatus('ready');
+        const rig = buildProceduralTurbine(arch, lbl, diaM, hM);
+        activeRig = rig;
+        procMountGroup.add(rig.root);
+        activeHasYawRef.current = rig.hasYaw;
+        activeCenterYRef.current = rig.rotorCenterLocalY;
+        setCalloutTexts({
+          rotor: rig.calloutRotorText,
+          flange: rig.calloutFlangeText,
+        });
+      }
+    };
+
+    swapProceduralRef.current = mountArchitecture;
+    mountArchitecture(
+      liveRef.current.architectureId,
+      liveRef.current.modelLabel,
+      liveRef.current.rotorDiaM,
+      liveRef.current.rotorHeightM
     );
 
-    // Wind ribbons & volumetric 3D field aligned to incoming wind axis center
+    // Wind ribbons & volumetric 3D field aligned to active rotor center
     const windDirGroup = new THREE.Group();
     siteAnchor.add(windDirGroup);
 
     const ribbons = createWaveWindRibbons({
       rotorCenter: new THREE.Vector3(0, 0, 0),
-      rotorRadiusScene: 0.62,
+      rotorRadiusScene: 0.72,
     });
     windDirGroup.add(ribbons.rootGroup);
 
     const volField = createVolumetricField3D(new THREE.Vector3(0, 0, 0));
     windDirGroup.add(volField.mesh);
 
-    // Force Vectors & Torque Ring
     const forceGroup = new THREE.Group();
     windDirGroup.add(forceGroup);
     const windArrow = new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), new THREE.Vector3(-2.35, 0, 0), 1.1, 0x0284c7, 0.24, 0.12);
@@ -546,15 +624,20 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
     forceGroup.add(windArrow, forceAxialArrow, forceLiftArrow);
 
     const torqueGroup = new THREE.Group();
-    yawGroup.add(torqueGroup);
-    const torqueRing = new THREE.Mesh(
-      new THREE.TorusGeometry(0.75, 0.024, 12, 48, Math.PI * 1.65),
+    siteAnchor.add(torqueGroup);
+    const torqueRingX = new THREE.Mesh(
+      new THREE.TorusGeometry(0.82, 0.024, 12, 48, Math.PI * 1.65),
       new THREE.MeshStandardMaterial({ color: '#7c3aed', emissive: '#6d28d9', emissiveIntensity: 0.45 })
     );
-    torqueRing.rotation.y = Math.PI / 2;
-    torqueGroup.add(torqueRing);
+    torqueRingX.rotation.y = Math.PI / 2;
+    const torqueRingY = new THREE.Mesh(
+      new THREE.TorusGeometry(0.88, 0.024, 12, 48, Math.PI * 1.65),
+      new THREE.MeshStandardMaterial({ color: '#7c3aed', emissive: '#6d28d9', emissiveIntensity: 0.45 })
+    );
+    torqueRingY.rotation.x = Math.PI / 2;
+    torqueGroup.add(torqueRingX, torqueRingY);
 
-    // Click Raycaster for Professional Component Inspection
+    // Raycaster across active model + mast/flange/foundation
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
     const onPointerDown = (ev: PointerEvent) => {
@@ -563,7 +646,11 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
       pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
       pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointer, camera);
-      const hits = raycaster.intersectObjects(clickable, false);
+      const targets =
+        liveRef.current.architectureId === 'archimedean_glb'
+          ? [...baseClickable, ...glbClickable]
+          : [...baseClickable, ...(activeRig?.clickable ?? [])];
+      const hits = raycaster.intersectObjects(targets, false);
       if (hits.length > 0) {
         const info = hits[0].object.userData.partInfo as SelectedPartInfo | undefined;
         if (info) onSelectPart(info);
@@ -571,7 +658,6 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
     };
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
 
-    // Label projection helpers
     const projV = new THREE.Vector3();
     const updateLabelPos = (id: string, worldPos: THREE.Vector3, visible: boolean) => {
       const node = labelRefs.current[id];
@@ -622,7 +708,6 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
             : Math.max(1.05, cur.config.hubHeightM * 0.16);
       const mountTopY = mastStartY + mastLen;
 
-      // Mast sits STRICTLY between foundation top (mastStartY) and GLB stand bottom (mountTopY)!
       mastPole.scale.set(1, mastLen, 1);
       mastPole.position.set(0, mastStartY + mastLen * 0.5, 0);
       topFlangeGroup.position.set(0, mountTopY, 0);
@@ -630,36 +715,63 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
       conduit.position.set(0.095, mastStartY + mastLen * 0.5, 0);
       jBox.position.set(0.16, mastStartY + Math.min(0.45, mastLen * 0.45), 0);
 
-      // Yaw group places GLB rotor shaft at mountTopY + dropToStandBottom so base stand rests FLUSH!
-      const axisYLocal = mountTopY + glbBaseToAxisRef.current;
-      yawGroup.position.set(0, axisYLocal, 0);
-      yawGroup.rotation.y = (-cur.config.turbineYawDeg * Math.PI) / 180;
-      rotorSpinGroup.position.set(-glbCenterXOffsetRef.current, 0, 0);
-      stationaryGlbGroup.position.set(-glbCenterXOffsetRef.current, 0, 0);
+      // Update rotor rotation speed visually scaled to physical omegaRadS
+      if (cur.isPlaying && cur.instantState.omegaRadS > 0) {
+        const spinScale = cur.architectureId === 'hawt_3blade' ? 0.32 : 0.48;
+        rotorAngleRef.current += cur.instantState.omegaRadS * dt * spinScale;
+      }
 
-      windDirGroup.position.set(0, axisYLocal, 0);
+      const yawRad = (-cur.config.turbineYawDeg * Math.PI) / 180;
+      let rotorCenterYLocal = mountTopY + activeCenterYRef.current;
+
+      if (cur.architectureId === 'archimedean_glb') {
+        const axisYLocal = mountTopY + glbBaseToAxisRef.current;
+        rotorCenterYLocal = axisYLocal;
+        glbYawGroup.position.set(0, axisYLocal, 0);
+        glbYawGroup.rotation.y = yawRad;
+        glbRotorSpinGroup.position.set(-glbCenterXOffsetRef.current, 0, 0);
+        glbStationaryGroup.position.set(-glbCenterXOffsetRef.current, 0, 0);
+        glbRotorSpinGroup.rotation.x = rotorAngleRef.current;
+        for (const p of glbPartsRef) {
+          if (cur.vizMode === 'wireframe') p.mesh.material = p.wireMat;
+          else if (cur.vizMode === 'material') p.mesh.material = p.roleMat;
+          else p.mesh.material = p.origMat;
+        }
+      } else if (activeRig) {
+        procMountGroup.position.set(0, mountTopY, 0);
+        procMountGroup.rotation.y = activeRig.hasYaw ? yawRad : 0;
+        if (activeRig.spinAxis === 'x') {
+          activeRig.rotorSpinGroup.rotation.set(rotorAngleRef.current, 0, 0);
+        } else {
+          activeRig.rotorSpinGroup.rotation.set(0, rotorAngleRef.current, 0);
+        }
+        rotorCenterYLocal = mountTopY + activeRig.rotorCenterLocalY;
+        for (const s of activeRig.matSwaps) {
+          if (cur.vizMode === 'wireframe') s.mesh.material = s.wireMat;
+          else if (cur.vizMode === 'material') s.mesh.material = s.roleMat;
+          else s.mesh.material = s.origMat;
+        }
+      }
+
+      windDirGroup.position.set(0, rotorCenterYLocal, 0);
       windDirGroup.rotation.y = (-cur.windDirectionDeg * Math.PI) / 180;
 
-      if (cur.isPlaying && cur.instantState.omegaRadS > 0) {
-        rotorAngleRef.current += cur.instantState.omegaRadS * dt * 0.45;
-      }
-      rotorSpinGroup.rotation.x = rotorAngleRef.current;
-
-      // Apply modes
-      for (const p of glbPartsRef) {
-        if (cur.vizMode === 'wireframe') p.mesh.material = p.wireMat;
-        else if (cur.vizMode === 'material') p.mesh.material = p.roleMat;
-        else p.mesh.material = p.origMat;
-      }
       forceGroup.visible = cur.vizMode === 'force';
       if (cur.vizMode === 'force') {
-        const fScale = Math.max(0.35, Math.min(1.65, cur.instantState.torqueNm / 12 + 0.35));
+        const fScale = Math.max(0.35, Math.min(1.65, cur.instantState.torqueNm / 14 + 0.35));
         forceAxialArrow.setLength(fScale, 0.2, 0.1);
         forceLiftArrow.setLength(fScale * 0.85, 0.18, 0.09);
       }
+
       torqueGroup.visible = cur.vizMode === 'torque';
       if (cur.vizMode === 'torque') {
-        torqueRing.rotation.x = elapsedS * Math.max(0.5, cur.instantState.omegaRadS * 0.3);
+        torqueGroup.position.set(0, rotorCenterYLocal, 0);
+        const isHorizontal = cur.architectureId === 'archimedean_glb' || cur.architectureId === 'hawt_3blade';
+        torqueRingX.visible = isHorizontal;
+        torqueRingY.visible = !isHorizontal;
+        torqueGroup.rotation.y = isHorizontal ? yawRad : 0;
+        if (isHorizontal) torqueRingX.rotation.x = elapsedS * Math.max(0.5, cur.instantState.omegaRadS * 0.25);
+        else torqueRingY.rotation.z = elapsedS * Math.max(0.5, cur.instantState.omegaRadS * 0.25);
       }
 
       const modeMap: Record<TwinVizMode, PrimaryVisualizationMode> = {
@@ -674,6 +786,7 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
       };
       const primaryMode = modeMap[cur.vizMode];
       const tel = makeTelemetry(cur.instantState, rotorAngleRef.current, cur.ambientTempC);
+      const rScene = activeRig?.rotorRadiusScene ?? 0.65;
 
       ribbons.update({
         dt: cur.isPlaying ? dt : 0,
@@ -688,7 +801,7 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
         flowAnimationSpeed: 1.0,
         normalShowAirflow: cur.vizMode === 'normal' || cur.vizMode === 'velocity',
         normalAirflowOpacity: cur.vizMode === 'velocity' ? 0.62 : 0.44,
-        rotorRadiusScene: 0.62,
+        rotorRadiusScene: rScene,
         thermalBoostC: 0,
       });
 
@@ -700,20 +813,19 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
         windSpeedMs: cur.windSpeedMs,
         tsr: cur.instantState.tsr,
         rotorAngleRad: rotorAngleRef.current,
-        rotorRadiusScene: 0.62,
+        rotorRadiusScene: rScene,
         ambientTempC: cur.ambientTempC,
         genTempC: tel.generatorTempC,
         bearingTempC: tel.bearingTempC,
-        genWorldPos: new THREE.Vector3(ox + 0.5, groundY + axisYLocal, oz),
-        bearingWorldPos: new THREE.Vector3(ox - 0.35, groundY + axisYLocal, oz),
+        genWorldPos: new THREE.Vector3(ox, groundY + (activeRig?.spinAxis === 'y' ? mountTopY + 0.14 : rotorCenterYLocal), oz),
+        bearingWorldPos: new THREE.Vector3(ox, groundY + mountTopY + 0.2, oz),
         groundWorldY: groundY,
         timeS: elapsedS,
       });
 
-      // Update projected engineering callout labels
-      updateLabelPos('rotor', new THREE.Vector3(ox, groundY + axisYLocal + 0.72, oz), cur.showLabels);
-      updateLabelPos('flange', new THREE.Vector3(ox + 0.35, groundY + mountTopY, oz), cur.showLabels);
-      updateLabelPos('mast', new THREE.Vector3(ox - 0.35, groundY + mastStartY + mastLen * 0.5, oz), cur.showLabels);
+      updateLabelPos('rotor', new THREE.Vector3(ox, groundY + rotorCenterYLocal + rScene + 0.22, oz), cur.showLabels);
+      updateLabelPos('flange', new THREE.Vector3(ox + 0.42, groundY + mountTopY, oz), cur.showLabels);
+      updateLabelPos('mast', new THREE.Vector3(ox - 0.36, groundY + mastStartY + mastLen * 0.5, oz), cur.showLabels);
       updateLabelPos('base', new THREE.Vector3(ox, groundY + 0.25, oz + 0.68), cur.showLabels);
 
       if (camTargetAnimRef.current?.active) {
@@ -741,6 +853,7 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
       cancelAnimationFrame(raf);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       ro.disconnect();
+      if (activeRig) activeRig.dispose();
       compassTex.dispose();
       ribbons.dispose();
       volField.dispose();
@@ -762,13 +875,16 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
 
   return (
     <div ref={hostRef} className="relative w-full h-full min-h-[380px] bg-sky-100 rounded-2xl overflow-hidden border border-slate-200 shadow-inner">
-      {/* Top-Left Coordinate & Telemetry Stamp */}
-      <div className="pointer-events-none absolute top-3 left-3 z-20 bg-slate-900/80 backdrop-blur-md text-white px-3 py-1.5 rounded-xl border border-white/15 shadow-sm">
-        <div className="flex items-center gap-2 text-[10px] font-bold tracking-wider uppercase text-sky-300">
+      {/* Top-Left Coordinate & Active Turbine Stamp */}
+      <div className="pointer-events-none absolute top-3 left-3 z-20 bg-slate-900/82 backdrop-blur-md text-white px-3 py-1.5 rounded-xl border border-white/15 shadow-sm max-w-[85%]">
+        <div className="flex items-center gap-2 text-[10px] font-bold tracking-wider uppercase text-sky-300 flex-wrap">
           <span className={`w-1.5 h-1.5 rounded-full ${isPlaying ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
-          DIGITAL TWIN • {vizMode.toUpperCase()}
+          <span>{vizMode.toUpperCase()}</span>
+          <span className="text-slate-400">•</span>
+          <span className="text-emerald-300 truncate">{instantState.operatingState}</span>
         </div>
-        <div className="text-[11px] font-mono font-semibold mt-0.5">
+        <div className="text-[11px] font-semibold mt-0.5 truncate">{modelLabel}</div>
+        <div className="text-[10px] font-mono text-slate-300">
           {latitude.toFixed(5)}° N, {longitude.toFixed(5)}° E • {terrain.centerElevationM.toFixed(1)} m AMSL
         </div>
       </div>
@@ -787,8 +903,8 @@ export const ArchimedesTerrainViewer: React.FC<Props> = ({
 
       {/* Projected 3D Engineering Callout Labels */}
       {[
-        { id: 'rotor', text: 'Spiral Blades (GLB)', color: 'border-blue-500 text-blue-900' },
-        { id: 'flange', text: 'Bolted Flange (Zero Axis Clip)', color: 'border-emerald-600 text-emerald-900' },
+        { id: 'rotor', text: calloutTexts.rotor, color: 'border-blue-500 text-blue-900' },
+        { id: 'flange', text: calloutTexts.flange, color: 'border-emerald-600 text-emerald-900' },
         { id: 'mast', text: 'Galvanized Mast', color: 'border-slate-600 text-slate-900' },
         { id: 'base', text: 'Plinth & Anchor Bolts', color: 'border-amber-600 text-amber-900' },
       ].map((l) => (
